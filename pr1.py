@@ -78,17 +78,23 @@ class TaskOffloadingFrameworkEngine:
         self.env = environment_plugin
         self.battery = initial_battery
         self.nodes = {
-            'Local':  {'speed': 1.0, 'energy_factor': 0.8, 'security': 5, 'reliability': 1.00},
-            'Edge': {'speed': 4.0, 'energy_factor': 0.05, 'security': 4, 'reliability': 0.95},
-            'Cloud': {'speed': 8.0, 'energy_factor': 0.02, 'security': 3, 'reliability': 0.99}
+            'Local': {'speed': 1.0, 'energy_factor': 0.8, 'security': 5, 'task_received': 0,'task_completed':0,'current_load':20},
+            'Edge': {'speed': 4.0, 'energy_factor': 0.05, 'security': 4, 'task_received': 0, 'task_completed':0,'current_load':30},
+            'Cloud': {'speed': 8.0, 'energy_factor': 0.02, 'security': 3, 'task_received': 0,'task_completed':0,'current_load':40}
         }
+    def get_reliability(self,node_name):
+        node = self.nodes[node_name]
+        if node["task_received"] == 0:
+            return 1.0
+
+        return node["task_completed"]/node["task_received"]    
 
     def calculate_heuristic_weights(self):
         if self.battery < 20:
             return np.array([0.1, 0.5, 0.2, 0.1, 0.1]) # Focus heavily on Energy minimization
         elif self.battery < 50:
             return np.array([0.2, 0.3, 0.2, 0.1, 0.2])
-        return np.array([0.25, 0.2, 0.2, 0.15, 0.2])   # Balanced state
+        return np.array([0.25, 0.2, 0.2, 0.15, 0.2]) # Balanced state
 
     def evaluate(self):
         history = {'task_id': [], 'battery': [], 'weights': [], 'decisions': [], 'latency': [], 'energy': [], 'scores': []}
@@ -113,14 +119,16 @@ class TaskOffloadingFrameworkEngine:
                 else:
                     bw = self.env.get_network_bandwidth(name)
                     trans_time = task['data_size'] / bw
-                    proc_time = task['cpu_cycles'] / (node['speed'] * 100000)
+                    effective_speed=node["speed"]*(1-node["current_load"]/100)
+                    effective_speed=max(0.5,effective_speed)
+                    proc_time=task["cpu_cycles"]/(effective_speed*100000)
                     lat = trans_time + proc_time
                     eng = trans_time * 0.3 
 
                 raw_matrix[r_idx, 0] = lat
                 raw_matrix[r_idx, 1] = eng
                 raw_matrix[r_idx, 2] = node['security']
-                raw_matrix[r_idx, 3] = node['reliability']
+                raw_matrix[r_idx, 3] = self.get_reliability(name)
                 raw_matrix[r_idx, 4] = lat / task['deadline']
 
             # Threshold Filters
@@ -139,6 +147,7 @@ class TaskOffloadingFrameworkEngine:
                 history['latency'].append(0)
                 history['energy'].append(0)
                 history['scores'].append(1.0)
+                history.setdefault("reliability", []).append(0.0)
                 continue
 
             # Normalization Matrix (0=Best, 1=Worst)
@@ -161,6 +170,11 @@ class TaskOffloadingFrameworkEngine:
                     best_decision = r_idx
 
             chosen_node = node_names[best_decision]
+            self.nodes[chosen_node]["task_received"]+=1
+
+            success=np.random.random()<0.97
+            if success:
+                self.nodes[chosen_node]["task_completed"]+=1
             actual_lat = raw_matrix[best_decision, 0]
             actual_eng = raw_matrix[best_decision, 1]
             
@@ -175,6 +189,14 @@ class TaskOffloadingFrameworkEngine:
             history['latency'].append(actual_lat)
             history['energy'].append(actual_eng)
             history['scores'].append(best_score)
+            history.setdefault("reliability",[]).append(
+                self.get_reliability(chosen_node)
+            )
+
+            self.nodes[chosen_node]["current_load"] += np.random.randint(-5, 6)
+            self.nodes[chosen_node]["current_load"] = np.clip(
+                self.nodes[chosen_node]["current_load"], 10, 95
+            )
 
         return history, base_local_lat, base_local_eng, fw_total_lat, fw_total_eng, failed_tasks
 
@@ -215,8 +237,12 @@ elif env_mode == "Manual Task Override":
     m_cycles = st.sidebar.slider("Computational Load (CPU Cycles)", 10000, 100000, 45000)
     m_deadline = st.sidebar.slider("Hard Execution Deadline (Seconds)", 0.05, 1.0, 0.25)
     m_sec = st.sidebar.slider("Required Security Privacy Level (1-5)", 1, 5, 3)
+    m_priority=st.sidebar.selectbox(
+        "Task Priority",
+        ["Emergency","High","Normal","Low"]
+    )
     
-    manual_task = {'id': m_id, 'data_size': m_size, 'cpu_cycles': m_cycles, 'deadline': m_deadline, 'security_req': m_sec}
+    manual_task = {'id': m_id, 'data_size': m_size, 'cpu_cycles': m_cycles, 'deadline': m_deadline, 'security_req': m_sec,'priority':m_priority}
     selected_environment = ManualInputEnvironment(manual_task)
 
 # --- EXECUTION ENGINE BUTTON TRIGGER ---
@@ -226,6 +252,22 @@ if st.sidebar.button("🚀 Run Optimization Framework", type="primary"):
     else:
         engine = TaskOffloadingFrameworkEngine(selected_environment, initial_batt)
         history, b_lat, b_eng, f_lat, f_eng, failed = engine.evaluate()
+
+        st.subheader("🎯 Final Offloading Decision")
+        if env_mode == "Manual Task Override":
+            decision = history["decisions"][-1]
+            if decision == "Local":
+                st.success("✅ Selected Node: LOCAL")
+            elif decision == "Edge":
+                st.success("🚀 Selected Node: EDGE SERVER")
+            elif decision == "Cloud":
+                st.info("☁️ Selected Node: CLOUD")
+            else:
+                st.error("❌ TASK DROPPED")
+        else:
+            counts = pd.Series(history["decisions"]).value_counts()
+            st.info("Task Stream Allocation: " + ", ".join([f"{k}: {v}" for k,v in counts.items()]))
+
         
         # --- RESULTS MAIN SCREEN DISPLAY ---
         st.subheader("📊 High-Level Performance Summary Metrics")
@@ -300,13 +342,14 @@ if st.sidebar.button("🚀 Run Optimization Framework", type="primary"):
         
         for idx in range(len(history['task_id'])):
             # 1 & 2: Pulling Hard Filters (if dropped, we handle gracefully)
-            req_sec = history.get('req_security', [3]*20)[idx]       # Constraint 1: Security Requirement
-            task_dead = history.get('deadlines', [0.5]*20)[idx]     # Constraint 2: Latency Deadline
+            req_sec = history.get('req_security', [3]*len(history['task_id']))[idx] # Constraint 1: Security Requirement
+            task_dead = history.get('deadlines', [0.5]*len(history['task_id']))[idx] 
+            rel=history.get('reliability',[0.98]*len(history['task_id']))[idx] # Constraint 2: Latency Deadline
             
             # 3, 4 & 5: Quantitative Metrics
-            lat = history['latency'][idx]                           # Constraint 3: Final Latency Result
-            eng = history['energy'][idx]                            # Constraint 4: Device Energy Drained
-            rel = history.get('reliability', [0.98]*20)[idx]        # Constraint 5: Channel Reliability
+            lat = history['latency'][idx] # Constraint 3: Final Latency Result
+            eng = history['energy'][idx] # Constraint 4: Device Energy Drained
+            rel = history['reliability'][idx] # Constraint 5: Channel Reliability
             
             # Derived Parameter: Over-Deadline Risk Factor
             risk_factor = (lat / task_dead) if task_dead > 0 else 1.0
